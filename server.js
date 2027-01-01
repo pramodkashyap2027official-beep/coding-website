@@ -8,6 +8,8 @@ import Database from "better-sqlite3";
 import dotenv from "dotenv";
 import fs from "node:fs";
 import crypto from "node:crypto";
+import QRCode from "qrcode";
+import nodemailer from "nodemailer";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -39,7 +41,7 @@ CREATE TABLE IF NOT EXISTS users (
  password_hash TEXT NOT NULL,
  role TEXT NOT NULL DEFAULT 'student' CHECK(role IN ('student','teacher','admin')),
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
- gender TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT '', dob TEXT NOT NULL DEFAULT '', mobile TEXT NOT NULL DEFAULT '', education TEXT NOT NULL DEFAULT '', institution TEXT NOT NULL DEFAULT '', learning_goal TEXT NOT NULL DEFAULT ''
+ gender TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT '', dob TEXT NOT NULL DEFAULT '', mobile TEXT NOT NULL DEFAULT '', education TEXT NOT NULL DEFAULT '', institution TEXT NOT NULL DEFAULT '', learning_goal TEXT NOT NULL DEFAULT '', profile_image TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS courses (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -109,7 +111,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 `);
 // Safe additive migration for databases created by earlier Coding Gyan builds.
 const existingUserColumns = new Set(db.prepare("PRAGMA table_info(users)").all().map(x=>x.name));
-for (const [column, definition] of [["gender","TEXT NOT NULL DEFAULT ''"],["city","TEXT NOT NULL DEFAULT ''"],["dob","TEXT NOT NULL DEFAULT ''"],["mobile","TEXT NOT NULL DEFAULT ''"],["education","TEXT NOT NULL DEFAULT ''"],["institution","TEXT NOT NULL DEFAULT ''"],["learning_goal","TEXT NOT NULL DEFAULT ''"]]) {
+for (const [column, definition] of [["gender","TEXT NOT NULL DEFAULT ''"],["city","TEXT NOT NULL DEFAULT ''"],["dob","TEXT NOT NULL DEFAULT ''"],["mobile","TEXT NOT NULL DEFAULT ''"],["education","TEXT NOT NULL DEFAULT ''"],["institution","TEXT NOT NULL DEFAULT ''"],["learning_goal","TEXT NOT NULL DEFAULT ''"],["profile_image","TEXT NOT NULL DEFAULT ''"]]) {
  if (!existingUserColumns.has(column)) db.exec(`ALTER TABLE users ADD COLUMN ${column} ${definition}`);
 }
 const certColumns = db.prepare("PRAGMA table_info(certificates)").all().map(x=>x.name);
@@ -131,7 +133,7 @@ if(process.env.ADMIN_EMAIL) db.prepare("UPDATE users SET role='admin' WHERE emai
 const app = express();
 app.disable("x-powered-by");
 app.use(helmet({ contentSecurityPolicy: false }));
-app.use(express.json({ limit: "32kb", verify:(req,res,buf)=>{req.rawBody=Buffer.from(buf);} }));
+app.use(express.json({ limit: "3mb", verify:(req,res,buf)=>{req.rawBody=Buffer.from(buf);} }));
 app.use(cookieParser());
 app.use(express.static(path.join(__dirname, "public")));
 const authLimiter = rateLimit({ windowMs: 15*60*1000, limit: 12, standardHeaders: "draft-7", legacyHeaders: false });
@@ -172,7 +174,7 @@ function optionalAuth(req,res,next) {
  if(token) { try { const claims=jwt.verify(token,JWT_SECRET); const user=db.prepare("SELECT id,email,role FROM users WHERE id=?").get(claims.sub); if(user) req.user={sub:user.id,email:user.email,role:user.role}; } catch { /* public route: expired optional session is treated as guest */ } }
  next();
 }
-function safeUser(row) { return { id:row.id, name:row.name, email:row.email, role:row.role, createdAt:row.created_at, gender:row.gender || "", city:row.city || "", dob:row.dob || "", mobile:row.mobile || "", education:row.education || "", institution:row.institution || "", learningGoal:row.learning_goal || "" }; }
+function safeUser(row) { return { id:row.id, name:row.name, email:row.email, role:row.role, createdAt:row.created_at, gender:row.gender || "", city:row.city || "", dob:row.dob || "", mobile:row.mobile || "", education:row.education || "", institution:row.institution || "", learningGoal:row.learning_goal || "", profileImage:row.profile_image || "" }; }
 app.get("/api/health", (_req,res)=>res.json({ok:true,service:"Coding Gyan API"}));
 app.post("/api/auth/register", authLimiter, async (req,res)=>{
  const name = String(req.body?.name || "").trim();
@@ -185,6 +187,8 @@ app.post("/api/auth/register", authLimiter, async (req,res)=>{
  const education = String(req.body?.education || "").trim();
  const institution = String(req.body?.institution || "").trim();
  const learningGoal = String(req.body?.learningGoal || "").trim();
+ const profileImage = String(req.body?.profileImage || "");
+ if (profileImage && (!/^data:image\/(jpeg|png|webp);base64,/.test(profileImage) || profileImage.length > 2_500_000)) return res.status(400).json({error:"Profile photo must be JPG, PNG or WEBP and under 1.8 MB."});
  if (name.length < 2 || name.length > 70) return res.status(400).json({error:"Name must be 2–70 characters."});
  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 190) return res.status(400).json({error:"Enter a valid email address."});
  if (password.length < 8 || password.length > 100) return res.status(400).json({error:"Password must be 8–100 characters."});
@@ -196,7 +200,7 @@ app.post("/api/auth/register", authLimiter, async (req,res)=>{
  try {
   const hash = await bcrypt.hash(password, 12);
   const role = process.env.ADMIN_EMAIL && email === process.env.ADMIN_EMAIL.trim().toLowerCase() ? "admin" : "student";
-  const result = db.prepare("INSERT INTO users(name,email,password_hash,role,gender,city,dob,mobile,education,institution,learning_goal) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(name,email,hash,role,gender,city,dob,mobile,education,institution,learningGoal);
+  const result = db.prepare("INSERT INTO users(name,email,password_hash,role,gender,city,dob,mobile,education,institution,learning_goal,profile_image) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").run(name,email,hash,role,gender,city,dob,mobile,education,institution,learningGoal,profileImage);
   const user = db.prepare("SELECT * FROM users WHERE id=?").get(result.lastInsertRowid);
   setSession(res,user); res.status(201).json({user:safeUser(user)});
  } catch(e) {
@@ -218,13 +222,14 @@ app.post("/api/auth/login", authLimiter, async (req,res)=>{
 });
 app.put("/api/me/profile", auth, (req,res)=>{
  const name=String(req.body?.name || "").trim(), gender=String(req.body?.gender || "").trim(), city=String(req.body?.city || "").trim(), dob=String(req.body?.dob || "").trim(), mobile=String(req.body?.mobile || "").replace(/[\s()-]/g, ""), education=String(req.body?.education || "").trim(), institution=String(req.body?.institution || "").trim(), learningGoal=String(req.body?.learningGoal || "").trim();
+ const profileImage=String(req.body?.profileImage || ""); if(profileImage && (!/^data:image\/(jpeg|png|webp);base64,/.test(profileImage) || profileImage.length>2_500_000)) return res.status(400).json({error:"Profile photo must be JPG, PNG or WEBP and under 1.8 MB."});
  if(name.length<2 || name.length>70) return res.status(400).json({error:"Name must be 2–70 characters."});
  if(!gender || gender.length>40) return res.status(400).json({error:"Please select a gender option."});
  if(city.length<2 || city.length>100) return res.status(400).json({error:"Please enter your city."});
  if(!/^\d{4}-\d{2}-\d{2}$/.test(dob) || Number.isNaN(Date.parse(dob)) || dob>new Date().toISOString().slice(0,10)) return res.status(400).json({error:"Please enter a valid date of birth."});
  if(!/^\+?\d{10,15}$/.test(mobile)) return res.status(400).json({error:"Enter a valid mobile number."});
  if(education.length>100 || institution.length>140 || learningGoal.length>300) return res.status(400).json({error:"Please shorten the optional details."});
- db.prepare("UPDATE users SET name=?,gender=?,city=?,dob=?,mobile=?,education=?,institution=?,learning_goal=? WHERE id=?").run(name,gender,city,dob,mobile,education,institution,learningGoal,req.user.sub);
+ db.prepare("UPDATE users SET name=?,gender=?,city=?,dob=?,mobile=?,education=?,institution=?,learning_goal=?,profile_image=CASE WHEN ?='' THEN profile_image ELSE ? END WHERE id=?").run(name,gender,city,dob,mobile,education,institution,learningGoal,profileImage,profileImage,req.user.sub);
  const user=db.prepare("SELECT * FROM users WHERE id=?").get(req.user.sub); res.json({user:safeUser(user)});
 });
 app.post("/api/auth/logout", (_req,res)=>{res.clearCookie("cg_session",{path:"/"});res.json({ok:true});});
@@ -374,13 +379,23 @@ app.patch("/api/admin/certificates/:code/revoke",auth,adminOnly,(req,res)=>{cons
 // Razorpay order creation and signature verification; secrets stay on the server.
 // UPI payments are recorded as submitted and require admin verification before course access is granted.
 const CODING_GYAN_UPI_ID = "pramodkashyap7018-2@okaxis";
+// Amount comes only from the saved course price (paise), never from browser input.
 app.post("/api/payments/upi/initiate",auth,(req,res)=>{
  const course=db.prepare("SELECT id,title,price_paise FROM courses WHERE id=?").get(Number(req.body?.courseId));
  if(!course)return res.status(404).json({error:"Course not found."});
- if(course.price_paise!==4900)return res.status(400).json({error:"Course price has changed. Refresh the page and try again."});
+ if(course.price_paise!==4900)return res.status(400).json({error:"Course price is not ₹49. Refresh the page or contact support."});
  if(db.prepare("SELECT 1 FROM enrollments WHERE user_id=? AND course_id=?").get(req.user.sub,course.id))return res.status(409).json({error:"You are already enrolled in this course."});
  const r=db.prepare("INSERT INTO payments(user_id,course_id,amount_paise,status,provider_reference) VALUES(?,?,?,'upi_pending',?)").run(req.user.sub,course.id,course.price_paise,`UPI-${Date.now()}-${req.user.sub}-${course.id}`);
- res.status(201).json({paymentId:r.lastInsertRowid,amountRupees:course.price_paise/100,upiId:CODING_GYAN_UPI_ID,qrUrl:"/upi-payment-qr.jpg",courseName:course.title,upiLink:`upi://pay?pa=${encodeURIComponent(CODING_GYAN_UPI_ID)}&pn=${encodeURIComponent("Coding Gyan")}&am=49.00&cu=INR&tn=${encodeURIComponent("Course payment "+course.title)}`});
+ const amount=(course.price_paise/100).toFixed(2);
+ const upiLink=`upi://pay?pa=${encodeURIComponent(CODING_GYAN_UPI_ID)}&pn=${encodeURIComponent("Coding Gyan")}&am=${amount}&cu=INR&tn=${encodeURIComponent("Course payment "+course.title)}`;
+ res.status(201).json({paymentId:r.lastInsertRowid,amountRupees:Number(amount),amountText:`₹${amount}`,upiId:CODING_GYAN_UPI_ID,qrUrl:`/api/payments/upi/qr/${r.lastInsertRowid}`,courseName:course.title,upiLink});
+});
+app.get("/api/payments/upi/qr/:paymentId",auth,async(req,res)=>{
+ const p=db.prepare("SELECT p.amount_paise,c.title FROM payments p JOIN courses c ON c.id=p.course_id WHERE p.id=? AND p.user_id=? AND p.status='upi_pending'").get(Number(req.params.paymentId),req.user.sub);
+ if(!p)return res.status(404).send("Payment request not found or expired.");
+ const amount=(p.amount_paise/100).toFixed(2);
+ const link=`upi://pay?pa=${encodeURIComponent(CODING_GYAN_UPI_ID)}&pn=${encodeURIComponent("Coding Gyan")}&am=${amount}&cu=INR&tn=${encodeURIComponent("Course payment "+p.title)}`;
+ try{const png=await QRCode.toBuffer(link,{type:"png",width:520,margin:2,errorCorrectionLevel:"M"});res.set("Cache-Control","no-store");res.type("png").send(png);}catch{res.status(500).send("Could not generate payment QR.");}
 });
 app.post("/api/payments/upi/submit",auth,(req,res)=>{
  const paymentId=Number(req.body?.paymentId),utr=String(req.body?.utr||"").trim();
@@ -392,10 +407,14 @@ app.post("/api/payments/upi/submit",auth,(req,res)=>{
  res.json({ok:true,message:"Payment reference submitted. Course access will activate after admin verification."});
 });
 app.get("/api/admin/upi-payments",auth,adminOnly,(req,res)=>res.json({items:db.prepare(`SELECT p.id,p.amount_paise,p.status,p.provider_reference,p.created_at,u.name,u.email,c.title FROM payments p JOIN users u ON u.id=p.user_id JOIN courses c ON c.id=p.course_id WHERE p.status IN ('upi_pending','upi_submitted') ORDER BY p.id DESC LIMIT 300`).all()}));
-app.patch("/api/admin/upi-payments/:id/approve",auth,adminOnly,(req,res)=>{
+app.patch("/api/admin/upi-payments/:id/approve",auth,adminOnly,async(req,res)=>{
  const payment=db.prepare("SELECT * FROM payments WHERE id=? AND status='upi_submitted'").get(Number(req.params.id));
  if(!payment)return res.status(404).json({error:"Submitted UPI payment not found."});
- const tx=db.transaction(()=>{db.prepare("UPDATE payments SET status='paid' WHERE id=?").run(payment.id);db.prepare("INSERT OR IGNORE INTO enrollments(user_id,course_id) VALUES(?,?)").run(payment.user_id,payment.course_id);});tx();res.json({ok:true,message:"Payment approved and course access activated."});
+ const tx=db.transaction(()=>{db.prepare("UPDATE payments SET status='paid' WHERE id=?").run(payment.id);db.prepare("INSERT OR IGNORE INTO enrollments(user_id,course_id) VALUES(?,?)").run(payment.user_id,payment.course_id);});tx();
+ const student=db.prepare("SELECT u.name,u.email,c.title FROM users u JOIN courses c ON c.id=? WHERE u.id=?").get(payment.course_id,payment.user_id);
+ let emailSent=false,emailNote="";
+ if(process.env.SMTP_HOST&&process.env.SMTP_USER&&process.env.SMTP_PASS&&student){try{const transporter=nodemailer.createTransport({host:process.env.SMTP_HOST,port:Number(process.env.SMTP_PORT||587),secure:String(process.env.SMTP_SECURE||"false")==="true",auth:{user:process.env.SMTP_USER,pass:process.env.SMTP_PASS}});await transporter.sendMail({from:process.env.MAIL_FROM||process.env.SMTP_USER,to:student.email,subject:"Payment confirmed – Coding Gyan",text:`Hi ${student.name},\n\nYour payment of ₹${(payment.amount_paise/100).toFixed(2)} for ${student.title} has been verified. Your course access is now active.\n\nThank you,\nCoding Gyan`});emailSent=true;}catch(err){console.error("Payment confirmation email failed:",err.message);emailNote="Course access activated, but confirmation email could not be sent. Check SMTP settings.";}}else{emailNote="Course access activated. Configure SMTP environment variables to send confirmation emails.";}
+ res.json({ok:true,emailSent,emailNote,message:"Payment approved and course access activated."});
 });
 app.post("/api/payments/create-order",auth,async(req,res)=>{const course=db.prepare("SELECT id,title,price_paise FROM courses WHERE id=?").get(Number(req.body?.courseId));if(!course)return res.status(404).json({error:"Course not found."});if(!course.price_paise)return res.status(400).json({error:"This course is free."});if(!process.env.RAZORPAY_KEY_ID||!process.env.RAZORPAY_KEY_SECRET)return res.status(503).json({error:"Razorpay keys are not configured on server."});try{const h=Buffer.from(`${process.env.RAZORPAY_KEY_ID}:${process.env.RAZORPAY_KEY_SECRET}`).toString("base64");const rr=await fetch("https://api.razorpay.com/v1/orders",{method:"POST",headers:{Authorization:`Basic ${h}`,"Content-Type":"application/json"},body:JSON.stringify({amount:course.price_paise,currency:"INR",receipt:`cg_${req.user.sub}_${course.id}_${Date.now()}`,notes:{userId:String(req.user.sub),courseId:String(course.id)}})});const o=await rr.json();if(!rr.ok)throw Error(o.error?.description||"Razorpay order failed");const r=db.prepare("INSERT INTO payments(user_id,course_id,amount_paise,status,provider_reference) VALUES(?,?,?,'pending',?)").run(req.user.sub,course.id,course.price_paise,o.id);res.status(201).json({paymentId:r.lastInsertRowid,orderId:o.id,amount:o.amount,currency:o.currency,keyId:process.env.RAZORPAY_KEY_ID,courseName:course.title});}catch(e){res.status(502).json({error:e.message});}});
 app.post("/api/payments/verify",auth,(req,res)=>{const {razorpay_order_id,razorpay_payment_id,razorpay_signature}=req.body||{};if(!razorpay_order_id||!razorpay_payment_id||!razorpay_signature||!process.env.RAZORPAY_KEY_SECRET)return res.status(400).json({error:"Payment verification data incomplete."});const p=db.prepare("SELECT * FROM payments WHERE provider_reference=? AND user_id=?").get(razorpay_order_id,req.user.sub);if(!p)return res.status(404).json({error:"Order not found."});const sig=crypto.createHmac("sha256",process.env.RAZORPAY_KEY_SECRET).update(`${razorpay_order_id}|${razorpay_payment_id}`).digest("hex"),a=Buffer.from(sig),b=Buffer.from(razorpay_signature);if(a.length!==b.length||!crypto.timingSafeEqual(a,b))return res.status(400).json({error:"Invalid payment signature."});db.prepare("UPDATE payments SET status='paid' WHERE id=?").run(p.id);db.prepare("INSERT OR IGNORE INTO enrollments(user_id,course_id) VALUES(?,?)").run(req.user.sub,p.course_id);res.json({ok:true,message:"Payment verified; course access activated."});});
@@ -405,7 +424,16 @@ const compilerLimiter=rateLimit({windowMs:60*1000,limit:8,standardHeaders:"draft
 app.post("/api/compiler/run",compilerLimiter,async(req,res)=>{const lang=String(req.body?.language||""),src=String(req.body?.source||""),stdin=String(req.body?.stdin||""),ids={cpp:54,c:50,python:71,javascript:63,java:62};if(!ids[lang])return res.status(400).json({error:"Unsupported language."});if(!src.trim()||src.length>20000||stdin.length>5000)return res.status(400).json({error:"Invalid source or input size."});const judgeUrl=process.env.JUDGE0_URL||"https://ce.judge0.com";try{const h={"Content-Type":"application/json"};if(process.env.JUDGE0_API_KEY)h["X-RapidAPI-Key"]=process.env.JUDGE0_API_KEY;if(process.env.JUDGE0_HOST)h["X-RapidAPI-Host"]=process.env.JUDGE0_HOST;const u=judgeUrl.replace(/\/$/,"");let r=await fetch(`${u}/submissions?base64_encoded=false&wait=true`,{method:"POST",headers:h,body:JSON.stringify({language_id:ids[lang],source_code:src,stdin,cpu_time_limit:3,wall_time_limit:5,memory_limit:128000})});let d=await r.json();if(r.status===201&&d.token){for(let i=0;i<15;i++){await new Promise(x=>setTimeout(x,600));r=await fetch(`${u}/submissions/${d.token}?base64_encoded=false`,{headers:h});d=await r.json();if(d.status?.id>=3)break;}}res.json({stdout:String(d.stdout||"").slice(0,12000),stderr:String(d.stderr||"").slice(0,12000),compile_output:String(d.compile_output||"").slice(0,12000),status:d.status?.description||"Unknown",time:d.time,memory:d.memory});}catch(e){res.status(502).json({error:"Compiler provider unavailable."});}});
 
 function adminOnly(req,res,next){if(req.user?.role!=="admin")return res.status(403).json({error:"Admin access required."});next();}
-app.get("/api/staff/users",auth,adminOnly,(_q,res)=>res.json({users:db.prepare("SELECT id,name,email,role,gender,city,dob,mobile,education,institution,learning_goal,created_at FROM users ORDER BY id DESC LIMIT 300").all()}));
+app.get("/api/staff/users",auth,adminOnly,(req,res)=>{
+ const q=String(req.query.q||"").trim().slice(0,100);
+ const users=db.prepare(`SELECT u.id,u.name,u.email,u.role,u.gender,u.city,u.dob,u.mobile,u.education,u.institution,u.learning_goal,u.created_at,
+ (SELECT COUNT(*) FROM enrollments e WHERE e.user_id=u.id) AS enrolled_courses,
+ (SELECT COUNT(*) FROM quiz_attempts qa WHERE qa.user_id=u.id) AS quiz_attempts,
+ (SELECT COALESCE(ROUND(AVG(CASE WHEN qa.total>0 THEN 100.0*qa.score/qa.total END),1),0) FROM quiz_attempts qa WHERE qa.user_id=u.id) AS average_quiz_percent,
+ (SELECT COUNT(*) FROM payments p WHERE p.user_id=u.id AND p.status='paid') AS successful_payments
+ FROM users u WHERE (?='' OR u.name LIKE ? OR u.email LIKE ? OR u.mobile LIKE ?) ORDER BY u.id DESC LIMIT 500`).all(q,q?`%${q}%`:"",q?`%${q}%`:"",q?`%${q}%`:"");
+ res.json({users});
+});
 app.patch("/api/staff/users/:id/role",auth,adminOnly,(req,res)=>{const role=String(req.body?.role||"");if(!["student","teacher","admin"].includes(role))return res.status(400).json({error:"Invalid role."});const id=Number(req.params.id);if(id===req.user.sub&&role!=="admin")return res.status(400).json({error:"Cannot remove your own admin role."});const r=db.prepare("UPDATE users SET role=? WHERE id=?").run(role,id);if(!r.changes)return res.status(404).json({error:"User not found."});res.json({ok:true});});
 app.post("/api/staff/courses",auth,adminOnly,(req,res)=>{const b=req.body||{},title=String(b.title||"").trim();if(!title)return res.status(400).json({error:"Course title required."});const slug=String(b.slug||title).toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"").slice(0,100);try{const r=db.prepare("INSERT INTO courses(slug,title,category,level,description,lessons,price_paise) VALUES(?,?,?,?,?,?,?)").run(slug,title,b.category||"Programming",b.level||"Beginner",b.description||"",Math.max(0,Number(b.lessons)||0),Math.round(Math.max(0,Number(b.priceRupees)||0)*100));res.status(201).json({id:r.lastInsertRowid});}catch{res.status(409).json({error:"Duplicate course slug or invalid course."});}});
 app.patch("/api/staff/courses/:id",auth,adminOnly,(req,res)=>{const id=Number(req.params.id),c=db.prepare("SELECT * FROM courses WHERE id=?").get(id);if(!c)return res.status(404).json({error:"Course not found."});const b=req.body||{};db.prepare("UPDATE courses SET title=?,category=?,level=?,description=?,lessons=?,price_paise=? WHERE id=?").run(b.title??c.title,b.category??c.category,b.level??c.level,b.description??c.description,Math.max(0,Number(b.lessons??c.lessons)),Math.round(Math.max(0,Number(b.priceRupees??c.price_paise/100))*100),id);res.json({ok:true});});

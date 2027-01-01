@@ -78,3 +78,12 @@ Push the updated project files to the same GitHub repository connected to Render
 - The frontend files are served from the `public` folder.
 - Never put database passwords, JWT secrets, payment secret keys or AI API keys in frontend JavaScript.
 - UPI proof must be checked by an admin before a paid course is unlocked.
+
+
+## UPI exact amount and payment confirmation email
+
+- The UPI QR is generated separately for each pending payment from the saved course price. The QR and UPI intent both carry the exact amount in INR (₹49.00 for the current launch courses). Do not use the old static `upi-payment-qr.jpg` for course checkout; it may not contain the amount.
+- Student submits the UTR. Admin must verify the received ₹49 in the bank/UPI app and approve it before course access is activated. A UTR entry alone is not proof of payment.
+- To send the confirmation email after admin approval, add these Render Environment Variables (use your email provider's SMTP/app password; never put it in GitHub): `SMTP_HOST`, `SMTP_PORT` (usually `587`), `SMTP_SECURE` (`false` for STARTTLS), `SMTP_USER`, `SMTP_PASS`, and optionally `MAIL_FROM`. For Gmail, use `smtp.gmail.com` and an App Password, not your normal account password.
+- Without SMTP variables, payment approval and course access still work, but no email is sent; the admin UI will show a warning.
+- Test with a small internal test course/payment before taking real student payments. UPI apps may display a confirmation screen where the payer must verify the amount; the QR pre-fills ₹49.00 but cannot force every UPI app to skip its own confirmation.
